@@ -1,0 +1,29 @@
+﻿[package]
+name = "automon"
+version.workspace = true
+edition.workspace = true
+description = "Automation launcher, monitor and debug runner (CLI + window)."
+
+[dependencies]
+automon-core = { path = "../automon-core" }
+automon-win = { path = "../automon-win" }
+anyhow = "1"
+chrono = "0.4"
+clap = { version = "4", features = ["derive"] }
+eframe = { version = "0.29", default-features = false, features = ["glow", "default_fonts", "accesskit"] }
+egui_extras = { version = "0.29", default-features = false }
+image = { version = "0.25", default-features = false, features = ["png", "ico"] }
+rfd = "0.15"
+serde_json = "1"
+windows = { version = "0.58", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[dev-dependencies]
+tempfile = "3"
