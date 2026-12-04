@@ -1,11 +1,9 @@
-//! Embedded ECCO icon and logo (only when present in the checkout; see build.rs).
+//! Embedded automon icon (monitor with the ECCO logo) and the optional ECCO
+//! logo (only when present in the checkout; see build.rs).
 
 use eframe::egui;
 
-#[cfg(automon_icon)]
-const ICON: Option<&[u8]> = Some(include_bytes!("../../../../../miscellaneous/automations/core/assets/ecco_error.ico"));
-#[cfg(not(automon_icon))]
-const ICON: Option<&[u8]> = None;
+const ICON: Option<&[u8]> = Some(include_bytes!("../../assets/automon.ico"));
 
 #[cfg(automon_logo)]
 const LOGO: Option<&[u8]> = Some(include_bytes!("../../../../../miscellaneous/automations/core/assets/ecco.png"));
@@ -22,7 +20,7 @@ fn decode(bytes: &[u8], max_side: u32) -> Option<image::RgbaImage> {
     Some(img.to_rgba8())
 }
 
-/// Window icon from `ecco_error.ico`.
+/// Window icon from `assets/automon.ico`.
 pub fn window_icon() -> Option<egui::IconData> {
     let rgba = decode(ICON?, 64)?;
     Some(egui::IconData { width: rgba.width(), height: rgba.height(), rgba: rgba.into_raw() })

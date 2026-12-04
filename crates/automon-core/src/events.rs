@@ -113,6 +113,9 @@ pub struct RunningMarker {
     /// Output log.
     #[serde(default)]
     pub log_path: Option<PathBuf>,
+    /// Run folder (progress, commit gate and artifact log; see `runctl`).
+    #[serde(default)]
+    pub run_dir: Option<PathBuf>,
 }
 
 /// Append-only JSONL event log in the data folder.
@@ -311,6 +314,7 @@ mod tests {
             started: Local::now(),
             timeout_s: Some(3600.0),
             log_path: None,
+            run_dir: None,
         };
         log.write_running(&marker("a", 1)).unwrap();
         log.write_running(&marker("b", 2)).unwrap();

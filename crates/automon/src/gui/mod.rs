@@ -10,7 +10,7 @@ mod settings_tab;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use automon_core::events::{RunEvent, RunningMarker};
+use automon_core::events::RunEvent;
 use automon_core::{RunStatus, Settings};
 use automon_win::lock::LockDir;
 use eframe::egui::{self, Color32, RichText};
@@ -18,7 +18,7 @@ use eframe::egui::{self, Color32, RichText};
 use crate::engine::{self, Context, System};
 use crate::sys::RealSystem;
 
-use poller::{PollConfig, PollUpdate, Poller};
+use poller::{PollConfig, PollUpdate, Poller, RunningRun};
 
 /// Green for Completed.
 pub const GREEN: Color32 = Color32::from_rgb(0x2e, 0x9e, 0x44);
@@ -26,6 +26,8 @@ pub const GREEN: Color32 = Color32::from_rgb(0x2e, 0x9e, 0x44);
 pub const AMBER: Color32 = Color32::from_rgb(0xd9, 0x8c, 0x00);
 /// Red for Failed.
 pub const RED: Color32 = Color32::from_rgb(0xd0, 0x30, 0x30);
+/// Grey for Cancelled.
+pub const GREY: Color32 = Color32::from_rgb(0x80, 0x86, 0x8b);
 
 /// Window options: title, size, icon and the OpenGL (glow) renderer.
 pub fn native_options() -> eframe::NativeOptions {
@@ -65,6 +67,7 @@ pub fn status_text(status: RunStatus) -> RichText {
         RunStatus::Completed => RichText::new("✔ Completed").color(GREEN),
         RunStatus::Incomplete => RichText::new("⚠ Incomplete").color(AMBER),
         RunStatus::Failed => RichText::new("✖ Failed").color(RED),
+        RunStatus::Cancelled => RichText::new("🚫 Cancelled").color(GREY),
     }
 }
 
@@ -98,7 +101,7 @@ pub struct Shared {
     /// All events, oldest first.
     pub events: Vec<RunEvent>,
     /// Runs in progress.
-    pub running: Vec<RunningMarker>,
+    pub running: Vec<RunningRun>,
     /// A debug run is active (settings must not change underneath it).
     pub debug_active: bool,
 }
@@ -362,7 +365,7 @@ mod tests {
         assert_eq!(options.renderer, eframe::Renderer::Glow);
         assert_eq!(options.viewport.title.as_deref(), Some("Automation Monitor"));
         // The ECCO icon is embedded when the checkout has it.
-        assert_eq!(options.viewport.icon.is_some(), cfg!(automon_icon));
+        assert!(options.viewport.icon.is_some(), "assets/automon.ico is always embedded");
     }
 
     #[test]

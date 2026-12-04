@@ -58,6 +58,7 @@ incomplete. A production run never asks questions.
 | 0 | Completed |
 | 2 | Incomplete (also when the script ended without reporting a result) |
 | 1 | Failed, timeout, or "Launch failed: ..." (bad root/python, unknown ID, lock not obtained) |
+| 3 | Cancelled with the Cancel button: files removed, run dropped from the monitor site |
 
 `automon.exe` is a window program: from `cmd` use `start /wait automon.exe run E2E`,
 from PowerShell `Start-Process automon.exe -ArgumentList 'run','E2E' -Wait -PassThru`.
@@ -92,7 +93,9 @@ On the command line questions are answered **Cancel** unless `--yes` is given.
 ## The window
 
 - **Monitor**: runs in progress, with elapsed time and timeout, and the latest
-  results (✔ Completed, ⚠ Incomplete, ✖ Failed). Click a row to see the
+  results (✔ Completed, ⚠ Incomplete, ✖ Failed, 🚫 Cancelled). HOC TO
+  TEMPLATES and P7 TO TEMPLATES also show a progress bar (articles done /
+  articles to run; hover it for the current article) and a **Cancel** button. Click a row to see the
   details and **Open log**. **Clear** hides the rows already shown, without
   deleting anything. Every 3 s automon also checks `automations\other\error.txt`
   and `automations\sap\error.txt` in the production root, and adds a Failed
@@ -105,12 +108,30 @@ On the command line questions are answered **Cancel** unless `--yes` is given.
   and text.
 - **Settings**: all fields, with Browse buttons and a ✔/✖ check for each path. **Save** writes `automon.toml`.
 
+## Cancel a run
+
+**Cancel** works only until the automation writes to the database (HOC: its
+first `HOC_logdata` row or KPI Appendix update, right after the first
+workbook; P7: the KPI and `SAP_logdata` writes at the end). After that the
+button is disabled. Cancel:
+
+1. stops the script and closes the category's Excel,
+2. deletes every file and folder the run generated or copied, and puts back
+   files it overwrote (folders that also hold other files are kept),
+3. releases the HOC/P7 Excel lock if the run held it,
+4. asks the monitor API to drop the run, so the site shows the automation's
+   previous status instead of Running.
+
+From a terminal: `automon.exe cancel HOC_TO_TEMPLATES`. Power Automate sees
+exit code 3. The start-up refresh of the costing database runs before cancel
+becomes available, so it is never interrupted.
+
 ## Files written
 
 | File | Purpose |
 | --- | --- |
 | `<data_dir>\events.jsonl` | One JSON line per run or `error.txt` detection (the window reads it). |
-| `<data_dir>\runs\<time>_<ID>_<id>\` | `output.log` (`[out]`/`[err]` lines), `result.json` from the script, `resolved_paths.jsonl` (debug). |
+| `<data_dir>\runs\<time>_<ID>_<id>\` | `output.log` (`[out]`/`[err]` lines), `result.json` from the script, `resolved_paths.jsonl` (debug), `progress.json`, `commit.gate`, `artifacts.jsonl` and `backup\` (cancel support). |
 | `<data_dir>\running\<id>.json` | Marker for a run in progress. Removed when the run ends. |
 | `<api_offline_fallback_root>\automon_run_events.csv` | Written when an API call fails or no API key exists. Falls back to `<data_dir>\offline`. |
 | `C:\ProgramData\automon\run.lock`, `run.lock.json`, `yield.request` | Machine lock shared by production and debug runs (`AUTOMON_LOCK_DIR` moves it). |

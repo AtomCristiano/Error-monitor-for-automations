@@ -51,11 +51,17 @@ pub fn start_body(api_name: &str, machine: &str, run_id: &str, time: &str) -> Va
     })
 }
 
-/// Endpoint and body for a final status; `None` for `Completed` (never sent).
+/// Body of `POST /api/runs/cancel`.
+pub fn cancel_body(run_id: &str, time: &str) -> Value {
+    json!({"run_id": run_id, "event_time_lisbon": time})
+}
+
+/// Endpoint and body for a final status; `None` for `Completed` (never
+/// sent) and `Cancelled` (sent with [`ApiClient::cancel`]).
 pub fn finish_request(run_id: &str, status: RunStatus, message: &str, time: &str) -> Option<(&'static str, Value)> {
     let message = truncate_chars(message, MAX_MESSAGE_CHARS);
     match status {
-        RunStatus::Completed => None,
+        RunStatus::Completed | RunStatus::Cancelled => None,
         RunStatus::Failed => Some((
             "/api/runs/fail",
             json!({"run_id": run_id, "error_message": message, "event_time_lisbon": time}),
@@ -141,6 +147,19 @@ impl ApiClient {
             return Ok(());
         };
         self.post(path, &body).map(|_| ()).map_err(|e| describe(path, e))
+    }
+
+    /// Drop a cancelled run: the API deletes the run, its logs and its
+    /// summary-log rows and points the automation back at its previous run.
+    /// A run the API no longer knows (404 "RunId not found") counts as
+    /// dropped; any other 404 (an API without the route) is an error, so the
+    /// caller falls back to `fail`.
+    pub fn cancel(&self, run_id: &str) -> Result<()> {
+        match self.post("/api/runs/cancel", &cancel_body(run_id, &lisbon_now())) {
+            Ok(_) => Ok(()),
+            Err(Attempt::Fatal(404, text)) if text.contains("RunId not found") => Ok(()),
+            Err(e) => Err(describe("cancel", e)),
+        }
     }
 
     fn post(&self, path: &str, body: &Value) -> std::result::Result<String, Attempt> {
@@ -265,6 +284,8 @@ mod tests {
         assert_eq!(body["machine_name"], "PC1");
         assert_eq!(body["run_id"], "id-1");
         assert!(finish_request("r", RunStatus::Completed, "x", "t").is_none());
+        assert!(finish_request("r", RunStatus::Cancelled, "x", "t").is_none());
+        assert_eq!(cancel_body("r", "t")["run_id"], "r");
         let long = "é".repeat(5000);
         let (path, body) = finish_request("r", RunStatus::Failed, &long, "t").unwrap();
         assert_eq!(path, "/api/runs/fail");

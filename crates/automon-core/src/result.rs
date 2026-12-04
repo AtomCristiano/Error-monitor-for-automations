@@ -16,24 +16,30 @@ pub enum RunStatus {
     Incomplete,
     /// The script or the launch failed.
     Failed,
+    /// The user cancelled the run before it wrote to the database; its files
+    /// were removed and the run was dropped from the monitor.
+    Cancelled,
 }
 
 impl RunStatus {
-    /// `"completed"`, `"incomplete"` or `"failed"`.
+    /// `"completed"`, `"incomplete"`, `"failed"` or `"cancelled"`.
     pub fn as_str(self) -> &'static str {
         match self {
             RunStatus::Completed => "completed",
             RunStatus::Incomplete => "incomplete",
             RunStatus::Failed => "failed",
+            RunStatus::Cancelled => "cancelled",
         }
     }
 
-    /// Process exit code of `automon run`: 0 completed, 2 incomplete, 1 failed.
+    /// Process exit code of `automon run`: 0 completed, 2 incomplete,
+    /// 1 failed, 3 cancelled.
     pub fn exit_code(self) -> i32 {
         match self {
             RunStatus::Completed => 0,
             RunStatus::Incomplete => 2,
             RunStatus::Failed => 1,
+            RunStatus::Cancelled => 3,
         }
     }
 }
@@ -44,6 +50,7 @@ impl fmt::Display for RunStatus {
             RunStatus::Completed => "Completed",
             RunStatus::Incomplete => "Incomplete",
             RunStatus::Failed => "Failed",
+            RunStatus::Cancelled => "Cancelled",
         })
     }
 }

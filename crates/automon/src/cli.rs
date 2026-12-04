@@ -1,4 +1,4 @@
-//! Command line: `run`, `list`, `check`, `sync`, `settings`.
+//! Command line: `run`, `cancel`, `list`, `check`, `sync`, `settings`.
 
 use std::io::Write;
 use std::path::PathBuf;
@@ -10,7 +10,9 @@ use std::time::Duration;
 
 use anyhow::{Context as _, Result};
 use automon_core::automations;
+use automon_core::events::EventLog;
 use automon_core::mode::{self, Mode};
+use automon_core::runctl::{self, GateState, RunFiles};
 use automon_core::result::format_hours;
 use automon_core::Settings;
 use clap::{Parser, Subcommand};
@@ -54,6 +56,13 @@ pub enum Command {
         /// Debug: close the category's Excel/SAP processes after the run.
         #[arg(long)]
         close_apps: bool,
+    },
+    /// Cancel a running automation before it writes to the database: the
+    /// run is stopped, its files are removed and it is dropped from the
+    /// monitor. Exit code 0 when cancelled, 1 when not running or too late.
+    Cancel {
+        /// Automation id (file stem, e.g. HOC_TO_TEMPLATES).
+        id: String,
     },
     /// List the runnable automations (production root; --dev: development).
     List {
@@ -189,7 +198,50 @@ pub fn execute(cli: Cli) -> Result<i32> {
             print_settings(&path, &ctx);
             Ok(0)
         }
+        Command::Cancel { id } => cancel_running(&ctx, &id),
     }
+}
+
+/// Win the commit gate of every running run of `id` that supports cancel.
+fn cancel_running(ctx: &Context, id: &str) -> Result<i32> {
+    let log = EventLog::open(&ctx.resolved.data_dir)?;
+    let system = Arc::clone(&ctx.system);
+    let runs: Vec<_> = log
+        .running(&|pid| system.pid_alive(pid))
+        .into_iter()
+        .filter(|m| m.automation_id.eq_ignore_ascii_case(id))
+        .collect();
+    if runs.is_empty() {
+        out(format!("{id} is not running"));
+        return Ok(1);
+    }
+    let mut code = 0;
+    for marker in runs {
+        let Some(files) = marker.run_dir.as_deref().map(RunFiles::in_dir) else {
+            out(format!("{} ({} run, pid {}) cannot be cancelled", marker.automation_id, marker.mode, marker.pid));
+            code = 1;
+            continue;
+        };
+        if files.progress().is_none() {
+            out(format!("{} does not support cancel (it reports no progress)", marker.automation_id));
+            code = 1;
+            continue;
+        }
+        match runctl::request_cancel(&files.gate)? {
+            GateState::Cancelled => out(format!(
+                "Cancelling {}: the run stops, its files are removed and it is dropped from the monitor",
+                marker.automation_id
+            )),
+            _ => {
+                out(format!(
+                    "Too late: {} already started writing to the database and keeps running",
+                    marker.automation_id
+                ));
+                code = 1;
+            }
+        }
+    }
+    Ok(code)
 }
 
 fn print_settings(path: &std::path::Path, ctx: &Context) {

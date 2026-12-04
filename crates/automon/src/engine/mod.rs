@@ -21,6 +21,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use automon_core::api::ApiClient;
 use automon_core::events::{EventLog, RunEvent, RunningMarker};
+use automon_core::runctl::{self, GateState, RunFiles, UndoReport};
 use automon_core::{Category, Mode, ResolvedSettings, RunStatus, Settings};
 use automon_win::lock::LockDir;
 use automon_win::procs::{AppKind, AppState, CloseOutcome, OfficeApp, ProcInfo};
@@ -47,6 +48,8 @@ pub trait Api: Send {
     fn start(&self, api_name: &str, machine: &str) -> anyhow::Result<Option<String>>;
     /// Report a final Failed/Incomplete status.
     fn finish(&self, run_id: &str, status: RunStatus, message: &str) -> anyhow::Result<()>;
+    /// Drop a cancelled run from the monitor.
+    fn cancel(&self, run_id: &str) -> anyhow::Result<()>;
 }
 
 impl Api for ApiClient {
@@ -56,6 +59,10 @@ impl Api for ApiClient {
 
     fn finish(&self, run_id: &str, status: RunStatus, message: &str) -> anyhow::Result<()> {
         ApiClient::finish(self, run_id, status, message)
+    }
+
+    fn cancel(&self, run_id: &str) -> anyhow::Result<()> {
+        ApiClient::cancel(self, run_id)
     }
 }
 
@@ -319,7 +326,8 @@ impl RunOutcome {
     }
 
     /// Exit code of the `automon` process: 0 completed, 2 incomplete,
-    /// 1 failed, refused or cancelled.
+    /// 1 failed or refused (also a debug flow stopped before the script ran),
+    /// 3 cancelled with the Cancel button (files removed, run dropped).
     pub fn process_exit_code(&self) -> i32 {
         if self.aborted {
             1
@@ -523,14 +531,46 @@ pub(crate) fn log_line(path: &Path, text: &str) {
     }
 }
 
-/// Environment for every Python child.
-pub(crate) fn base_env(result_file: &Path) -> Vec<(String, String)> {
-    vec![
+/// Environment for every Python child: output settings, the result file
+/// and the run-control files of the run folder (see [`runctl`]).
+pub(crate) fn base_env(run_dir: &Path, result_file: &Path) -> Vec<(String, String)> {
+    let mut env = vec![
         ("PYTHONUNBUFFERED".to_string(), "1".to_string()),
         ("PYTHONIOENCODING".to_string(), "utf-8".to_string()),
         ("AUTOMATION_LOCAL_RESULT_FILE".to_string(), result_file.to_string_lossy().into_owned()),
-    ]
+    ];
+    env.extend(RunFiles::in_dir(run_dir).env());
+    env
 }
+
+/// Stop reason [`run_child`] reports when the Cancel button won the commit gate.
+pub(crate) const CANCEL_REASON: &str = "Cancelled by the user";
+
+/// `Some(CANCEL_REASON)` once the commit gate of the run says cancel.
+pub(crate) fn gate_cancelled(files: &RunFiles) -> Option<String> {
+    (files.gate() == GateState::Cancelled).then(|| CANCEL_REASON.to_string())
+}
+
+/// After a cancel: close the category's Excel/SAP (they may hold the files
+/// open), then undo what the script recorded in `artifacts.jsonl`.
+pub(crate) fn undo_cancelled_run(ctx: &Context, rep: &Reporter, category: Category, run_dir: &Path) -> UndoReport {
+    close_category_apps(ctx, rep, category, false);
+    let files = RunFiles::in_dir(run_dir);
+    let artifacts = runctl::read_artifacts(&files.artifacts);
+    let report = runctl::undo(&artifacts, UNDO_ATTEMPTS, UNDO_RETRY_DELAY);
+    rep.log(format!("Cancel cleanup: {}", report.summary()));
+    for dir in &report.dirs_kept {
+        rep.log(format!("Cancel cleanup: kept {} (it holds files the run did not create)", dir.display()));
+    }
+    for error in &report.errors {
+        rep.log(format!("Cancel cleanup: {error}"));
+    }
+    report
+}
+
+/// Attempts and delay for files still locked right after the kill.
+const UNDO_ATTEMPTS: u32 = 5;
+const UNDO_RETRY_DELAY: Duration = Duration::from_secs(1);
 
 /// Case-insensitive "is `path` inside `base`" on normalized strings.
 pub(crate) fn is_under(path: &Path, base: &Path) -> bool {

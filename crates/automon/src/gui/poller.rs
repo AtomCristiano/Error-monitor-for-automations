@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 
 use automon_core::api::truncate_chars;
 use automon_core::events::{self, EventLog, RunEvent, RunningMarker};
+use automon_core::runctl::{GateState, Progress, RunFiles};
 use automon_core::{Mode, RunStatus};
 use chrono::Local;
 use eframe::egui;
@@ -25,7 +26,34 @@ pub enum PollUpdate {
     /// New events; `reset` = the data folder changed, replace the list.
     Events { events: Vec<RunEvent>, reset: bool },
     /// Runs in progress.
-    Running(Vec<RunningMarker>),
+    Running(Vec<RunningRun>),
+}
+
+/// A run in progress with what its script reports.
+#[derive(Clone, Debug)]
+pub struct RunningRun {
+    /// The running marker.
+    pub marker: RunningMarker,
+    /// Progress from `progress.json` (scripts that support it).
+    pub progress: Option<Progress>,
+    /// Commit gate: whether the run can still be cancelled.
+    pub gate: GateState,
+}
+
+impl RunningRun {
+    fn read(marker: RunningMarker) -> RunningRun {
+        let files = marker.run_dir.as_deref().map(RunFiles::in_dir);
+        RunningRun {
+            progress: files.as_ref().and_then(RunFiles::progress),
+            gate: files.as_ref().map(RunFiles::gate).unwrap_or(GateState::Open),
+            marker,
+        }
+    }
+
+    /// Commit gate file, when the run has a run folder.
+    pub fn gate_path(&self) -> Option<PathBuf> {
+        self.marker.run_dir.as_deref().map(|d| RunFiles::in_dir(d).gate)
+    }
 }
 
 /// Folders the poller watches (changed when settings are saved).
@@ -192,6 +220,7 @@ fn poll_loop(config: Arc<Mutex<PollConfig>>, system: Arc<dyn System>, tx: Sender
             if last_running.as_ref() != Some(&ids) || !running.is_empty() {
                 last_running = Some(ids);
                 changed = true;
+                let running = running.into_iter().map(RunningRun::read).collect();
                 if tx.send(PollUpdate::Running(running)).is_err() {
                     return;
                 }

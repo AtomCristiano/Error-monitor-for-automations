@@ -10,13 +10,14 @@ use automon_core::events::{self, EventLog, RunEvent, RunningMarker};
 use automon_core::mode::{self, Mode};
 use automon_core::pathconfig::PathConfig;
 use automon_core::result::{self, LocalResult, RunStatus};
+use automon_core::runctl::RunFiles;
 use automon_win::lock::{LockInfo, LockKind};
 use automon_win::runner::CommandSpec;
 use chrono::{DateTime, Local};
 
 use super::{
-    base_env, close_category_apps, log_line, new_run_dir, run_child, Api, Context, ErrorTxtWatch, MarkerGuard,
-    Reporter, RunOutcome,
+    base_env, close_category_apps, gate_cancelled, log_line, new_run_dir, run_child, undo_cancelled_run, Api,
+    Context, ErrorTxtWatch, MarkerGuard, Reporter, RunOutcome, CANCEL_REASON,
 };
 
 /// Options of a production run.
@@ -76,6 +77,22 @@ impl<'a> ApiSession<'a> {
             Err(e) => {
                 self.fail(e);
                 None
+            }
+        }
+    }
+
+    /// Drop a cancelled run; when that fails, mark it failed so the monitor
+    /// never keeps showing it as Running.
+    fn cancel(&mut self, run_id: &str, message: &str) {
+        let result = match self.client() {
+            Ok(client) => client.cancel(run_id).map_err(|e| format!("{e:#}")),
+            Err(reason) => Err(reason),
+        };
+        match result {
+            Ok(()) => self.rep.log(format!("API run {run_id} dropped")),
+            Err(e) => {
+                self.fail(e.clone());
+                self.finish(run_id, RunStatus::Failed, &format!("{message} The run could not be removed: {e}"));
             }
         }
     }
@@ -299,6 +316,7 @@ pub fn run_production(ctx: &Context, opts: &ProductionOptions, rep: &Reporter, c
             started,
             timeout_s: Some(timeout.as_secs_f64()),
             log_path: Some(log_path.clone()),
+            run_dir: Some(run_dir.clone()),
         },
     );
 
@@ -309,7 +327,7 @@ pub fn run_production(ctx: &Context, opts: &ProductionOptions, rep: &Reporter, c
     let run_id = api.start(&api_name);
 
     let error_watch = ErrorTxtWatch::before(automation.error_txt());
-    let mut env = base_env(&result_file);
+    let mut env = base_env(&run_dir, &result_file);
     if let Some(run_id) = &run_id {
         env.push(("AUTOMATION_MONITOR_RUN_ID".to_string(), run_id.clone()));
     }
@@ -323,9 +341,15 @@ pub fn run_production(ctx: &Context, opts: &ProductionOptions, rep: &Reporter, c
     log_line(&log_path, &format!("{} -m {} (cwd {})", spec.program.display(), automation.module, root.display()));
     rep.log(format!("Running {} -m {} (timeout {} h)", spec.program.display(), automation.module, result::format_hours(timeout)));
 
-    let mut poll = || cancel.load(Ordering::SeqCst).then(|| "Stopped by the user".to_string());
+    let run_files = RunFiles::in_dir(&run_dir);
+    let mut poll = || {
+        if cancel.load(Ordering::SeqCst) {
+            return Some("Stopped by the user".to_string());
+        }
+        gate_cancelled(&run_files)
+    };
     let mut closed_apps = false;
-    let (status, message, exit_code) = match run_child(&spec, &log_path, Some(timeout), rep, &mut poll) {
+    let (status, mut message, exit_code) = match run_child(&spec, &log_path, Some(timeout), rep, &mut poll) {
         Err(e) => (RunStatus::Failed, format!("Launch failed: could not start {}: {e}", spec.program.display()), None),
         Ok(child) => {
             if child.timed_out {
@@ -334,6 +358,7 @@ pub fn run_production(ctx: &Context, opts: &ProductionOptions, rep: &Reporter, c
                 closed_apps = true;
             }
             let (status, message) = match &child.stopped {
+                Some(reason) if reason == CANCEL_REASON => (RunStatus::Cancelled, reason.clone()),
                 Some(reason) => (RunStatus::Failed, reason.clone()),
                 None => {
                     let local = LocalResult::read(&result_file);
@@ -352,10 +377,33 @@ pub fn run_production(ctx: &Context, opts: &ProductionOptions, rep: &Reporter, c
         }
     };
 
+    // Cancelled before any database write: undo the files and drop the run
+    // (the script may have started its own run when automon could not).
+    let mut run_id = run_id;
+    if status == RunStatus::Cancelled {
+        let undo = undo_cancelled_run(ctx, rep, automation.category, &run_dir);
+        closed_apps = true;
+        message = format!("Cancelled by the user before any database write: {}", undo.summary());
+        if !undo.errors.is_empty() {
+            message.push_str(&format!(" (see {})", log_path.display()));
+            for error in &undo.errors {
+                log_line(&log_path, &format!("cancel cleanup: {error}"));
+            }
+        }
+        run_id = run_id
+            .or_else(|| run_files.progress().and_then(|p| p.run_id))
+            .or_else(|| LocalResult::read(&result_file).and_then(|l| l.run_id))
+            .filter(|id| !id.trim().is_empty() && id != "local-run");
+        match &run_id {
+            Some(id) => api.cancel(id, &message),
+            None => rep.log("No API run to drop"),
+        }
+    }
+
     // The script reports to the API itself when it wrote result.json.
     let script_reported = LocalResult::read(&result_file).is_some();
     if let Some(run_id) = &run_id {
-        if !script_reported && status != RunStatus::Completed {
+        if !script_reported && status != RunStatus::Completed && status != RunStatus::Cancelled {
             api.finish(run_id, status, &message);
         }
     }

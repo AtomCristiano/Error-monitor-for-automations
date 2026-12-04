@@ -4,7 +4,8 @@
 Windows executable with two entry points:
 
 - `automon run <ID>`: headless production launch, called by Power Automate
-  instead of `python.exe`. Exit code: 0 completed, 2 incomplete, 1 failed.
+  instead of `python.exe`. Exit code: 0 completed, 2 incomplete, 1 failed,
+  3 cancelled.
 - `automon` (no arguments): the window (Monitor, Debug, History, Settings).
 
 Production and debug runs happen on the **same PC**. Debug runs use the
@@ -73,6 +74,35 @@ the test spawned.
   - production: `AUTOMATION_MONITOR_RUN_ID=<run_id>` when automon started the API run
   - debug: `AUTOMATION_SANDBOX_ROOT=<sandbox>`, `AUTOMATION_SANDBOX_MANAGED=1`
     (Python maps paths but never copies), `AUTOMATION_SANDBOX_REPORT=<run dir>\resolved_paths.jsonl`
+  - always (run control, `automations/core/run_control.py`, inert until the
+    script calls `run_control.activate()`; HOC and P7 TO TEMPLATES do):
+    `AUTOMATION_PROGRESS_FILE=<run dir>\progress.json`,
+    `AUTOMATION_COMMIT_GATE=<run dir>\commit.gate`,
+    `AUTOMATION_ARTIFACTS_FILE=<run dir>\artifacts.jsonl`.
+- Run control (`runctl` module):
+  - `progress.json` `{"total": n|null, "done", "unit", "label", "run_id", "time"}`,
+    rewritten atomically; `run_id` is the API run the script uses.
+  - `commit.gate`: created exclusively (`create_new` / Python `open(.., "x")`);
+    the first writer wins. Python writes `commit\n<reason>` in
+    `run_control.commit_point()` right before its first database or KPI write
+    (HOC: `HOC_logdata`, KPI Appendix, KPI dates; P7: `SAP_logdata`, KPI
+    P7DATA); automon writes `cancel`. Anything but `cancel` counts as
+    committed. A script that loses to `cancel` blocks (then raises
+    `RunCancelled`, a `BaseException`) and never writes.
+  - `artifacts.jsonl`, written by Python *before* each change:
+    `{"op":"file","path","backup"}` (backup = copy of an overwritten file in
+    `<run dir>\backup\`, null for a new file), `{"op":"dir","path"}` (folders
+    that did not exist), `{"op":"lock","path","owner"}` (lock file owned while
+    it starts with `<owner> - `). Each path is recorded once per run.
+  - Cancel: the Monitor tab's Cancel button (or `automon cancel <ID>`) wins
+    the gate; the run's `automon` process sees it within 250 ms, kills the
+    job, closes the category's Excel/SAP, undoes `artifacts.jsonl` in reverse
+    (delete new files, restore backups, remove created folders only when
+    empty, release owned locks; 5 attempts 1 s apart), then (production) calls
+    `POST /api/runs/cancel` for the marker's or `progress.json`'s run id; when
+    that fails it sends `fail` so the site never keeps the run as Running.
+    Status `Cancelled`, exit code 3, event appended; debug runs undo the
+    sandbox files only.
 - `result.json` written by Python whenever the script calls
   complete/incomplete/fail: `{"status": "completed"|"incomplete"|"failed",
   "message": "...", "time": "<iso>", "run_id": "..."|null}`. Last write wins.
@@ -94,6 +124,11 @@ is `ECCO_AUTOMATION_MONITOR` (check `UserName == INGEST_API_KEY`) or
 - `POST /api/runs/start` `{automation_name, machine_name, message, run_id (uuid v4), event_time_lisbon}` → `{run_id}`. 404 = not registered: continue without a run id (the script registers and starts its own run).
 - `POST /api/runs/fail` `{run_id, error_message (≤4000 chars), event_time_lisbon}`
 - `POST /api/runs/incomplete` `{run_id, message (≤4000), event_time_lisbon}`
+- `POST /api/runs/cancel` `{run_id, event_time_lisbon}`: deletes the run, its
+  `AutomationRunLogs` and any `SAP_logdata`/`HOC_logdata`/`SIGNEDPRICES_logdata`
+  rows with its `RunID`, subtracts a final status it reported from the stats,
+  points `AutomationStats.LatestRunId` at the previous run and notifies the
+  site (`run_cancelled`). 404 (unknown run) counts as done.
 - `event_time_lisbon`: ISO-8601 with offset in `Europe/Lisbon`.
 - Retries: 3 attempts, 5 s apart, on connect errors/timeouts/408/429/5xx; 15 s timeout.
   On final failure the caller writes the CSV fallback.
@@ -185,7 +220,8 @@ Report per workbook: links rewritten, links left (with reason), notes.
 
 ### result
 `LocalResult::read(path) -> Option<LocalResult>`;
-`RunStatus { Completed, Incomplete, Failed }` (+ `Display`, colors decided in GUI);
+`RunStatus { Completed, Incomplete, Failed, Cancelled }` (+ `Display`, colors
+decided in GUI; `Cancelled` only comes from the Cancel flow, never from `classify`);
 `classify(local, exit_code: Option<i32>, timed_out, timeout, stderr_tail, error_txt)
 -> (RunStatus, String)`: timeout → Failed "Timeout error after X h"; local result →
 its status/message; no result + non-zero exit → Failed "Exit code N: <error.txt
@@ -255,9 +291,14 @@ pub mod credential; // read_api_key
 - `main.rs`: `#![windows_subsystem = "windows"]`; with arguments, attach to the
   parent console (`AttachConsole(ATTACH_PARENT_PROCESS)`) and run the CLI;
   without arguments open the window.
-- CLI (`clap`): `run <ID> [--dev]`, `list [--dev]`, `check <ID>` (debug preflight
-  only, prints findings), `sync` (debug sandbox sync + relink), `settings`
-  (print path of automon.toml and the resolved values).
+- CLI (`clap`): `run <ID> [--dev]`, `cancel <ID>` (win the commit gate of
+  every running run of the automation that reports progress; exit 0 when
+  cancelled, 1 when not running, unsupported or already committed),
+  `list [--dev]`, `check <ID>` (debug preflight only, prints findings), `sync`
+  (debug sandbox sync + relink), `settings` (print path of automon.toml and
+  the resolved values).
+- Running markers also carry `run_dir`, so the window and `cancel` find
+  `progress.json` and `commit.gate`.
 - `engine.rs`: shared by CLI and GUI, reports progress through a channel.
   - **Production run**: validate settings/root/python (any problem → Failed
     "Launch failed: ...", event + API start/fail when possible, exit 1) →
@@ -290,9 +331,13 @@ pub mod credential; // read_api_key
        ticked "Close Excel/SAP after the run". Event with mode `development`;
        never the API, never the CSV fallback.
 - `gui/`: eframe/egui window "Automation Monitor".
-  - **Monitor**: runs in progress (running markers) with elapsed/timeout;
-    table Time / Automation / Mode / Status (✔ green Completed, ⚠ amber
-    Incomplete, ✖ red Failed) / Message, newest first; Clear hides rows from
+  - **Monitor**: runs in progress (running markers) with elapsed/timeout, a
+    progress bar `done / total <unit>` (hover: label) for scripts that write
+    `progress.json`, and Cancel: enabled while the gate is open, disabled
+    (with the reason) once committed, "Cancelling…" after a cancel; a
+    confirmation window precedes `request_cancel`. Results table Time /
+    Automation / Mode / Status (✔ green Completed, ⚠ amber Incomplete, ✖ red
+    Failed, 🚫 grey Cancelled) / Message, newest first; Clear hides rows from
     the view only; clicking a row shows details (full message, log path with
     an "Open log" button). Also polls `error.txt` in the production root's
     `automations\other` and `automations\sap` every 3 s and adds a Failed row
@@ -306,5 +351,8 @@ pub mod credential; // read_api_key
   - **History**: all events (both modes), filter by mode/status/text.
   - **Settings**: edit every Settings field with Browse buttons (`rfd`), live
     validation using `validate_root` (✔/✖ per path), Save.
-  - Uses `ecco_error.ico` / `ecco.png` from `miscellaneous/automations/core/assets`
-    embedded with `include_bytes!` if present.
+  - Icon: `crates/automon/assets/automon.ico` (a monitor with the ECCO logo),
+    the window icon and, through a `.res` file `build.rs` writes and passes to
+    the MSVC linker, the exe icon. `ecco.png` from
+    `miscellaneous/automations/core/assets` is embedded with `include_bytes!`
+    if present.

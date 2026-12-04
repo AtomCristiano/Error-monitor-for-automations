@@ -15,6 +15,7 @@ use automon::engine::{
     RunOutcome, Step, StepState,
 };
 use automon_core::events::OFFLINE_CSV_HEADER;
+use automon_core::runctl::{self, GateState, RunFiles};
 use automon_core::{Mode, RunStatus};
 use automon_win::lock::{LockDir, LockKind};
 use automon_win::procs::{AppKind, AppState, ProcInfo};
@@ -188,6 +189,80 @@ fn production_no_result_sends_incomplete() {
     assert_eq!(out.message, "Script ended without reporting a result");
     assert_eq!(out.process_exit_code(), 2);
     assert_eq!(api.paths(), vec!["/api/runs/start", "/api/runs/incomplete"]);
+}
+
+/// Start a production run on a thread and wait until its script wrote
+/// `progress.json`; returns the run folder and the thread.
+fn start_and_wait_for_progress(
+    ctx: &Context,
+    f: &Fixture,
+    id: &str,
+) -> (std::path::PathBuf, thread::JoinHandle<RunOutcome>) {
+    let run_ctx = ctx.clone();
+    let opts = ProductionOptions { automation_id: id.to_string(), timeout_hours: None };
+    let handle = thread::spawn(move || run_production(&run_ctx, &opts, &Reporter::silent(), &AtomicBool::new(false)));
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let found = fs::read_dir(f.data_dir.join("runs"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .find(|d| d.join("progress.json").is_file());
+        if let Some(dir) = found {
+            return (dir, handle);
+        }
+        assert!(Instant::now() < deadline, "the script never reported progress");
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
+#[test]
+fn production_cancel_undoes_files_and_drops_the_run() {
+    let f = Fixture::new();
+    let api = StubApi::start();
+    let system = FakeSystem::with_key("k");
+    let mut settings = f.settings();
+    settings.api_url = api.url.clone();
+    let ctx = f.ctx(settings, Arc::clone(&system));
+
+    let (run_dir, handle) = start_and_wait_for_progress(&ctx, &f, "fake_cancel");
+    let files = RunFiles::in_dir(&run_dir);
+    let progress = files.progress().unwrap();
+    assert_eq!((progress.done, progress.total), (1, Some(3)));
+    assert_eq!(progress.run_id.as_deref(), Some("stub-run-1"));
+    assert!(run_dir.join("out").join("made.txt").is_file());
+    assert_eq!(runctl::request_cancel(&files.gate).unwrap(), GateState::Cancelled);
+
+    let out = handle.join().unwrap();
+    assert_eq!(out.status, RunStatus::Cancelled, "{}", out.message);
+    assert_eq!(out.process_exit_code(), 3);
+    assert!(out.message.contains("1 file(s) deleted, 1 restored, 1 folder(s) removed"), "{}", out.message);
+    assert!(!run_dir.join("out").exists());
+    assert_eq!(fs::read_to_string(run_dir.join("existing.txt")).unwrap(), "old");
+    assert_eq!(api.paths(), vec!["/api/runs/start", "/api/runs/cancel"]);
+    assert!(api.requests.lock().unwrap()[1].1.contains("stub-run-1"));
+    let events = f.events();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].status, RunStatus::Cancelled);
+    assert!(out.offline_csv.is_none());
+}
+
+#[test]
+fn production_cancel_after_commit_is_refused() {
+    let f = Fixture::new();
+    let api = StubApi::start();
+    let system = FakeSystem::with_key("k");
+    let mut settings = f.settings();
+    settings.api_url = api.url.clone();
+    let ctx = f.ctx(settings, Arc::clone(&system));
+
+    let (run_dir, handle) = start_and_wait_for_progress(&ctx, &f, "fake_commit");
+    let gate = RunFiles::in_dir(&run_dir).gate;
+    assert_eq!(runctl::request_cancel(&gate).unwrap(), GateState::Committed("logdata write".into()));
+    let out = handle.join().unwrap();
+    assert_eq!(out.status, RunStatus::Completed, "{}", out.message);
+    assert_eq!(api.paths(), vec!["/api/runs/start"]);
 }
 
 #[test]

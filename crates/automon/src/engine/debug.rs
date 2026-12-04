@@ -12,14 +12,16 @@ use automon_core::mode::{self, Mode};
 use automon_core::pathconfig::PathConfig;
 use automon_core::relink;
 use automon_core::result::{self, LocalResult, RunStatus};
+use automon_core::runctl::RunFiles;
 use automon_core::sandbox::{self, FileIssueKind, ResolvedPathRecord, SourcePlan, SyncReport, SyncStatus};
 use automon_win::lock::{LockKind, MachineLock};
 use automon_win::runner::CommandSpec;
 use chrono::Local;
 
 use super::{
-    base_env, category_apps, close_category_apps, describe_app, describe_close, is_under, log_line, new_run_dir,
-    run_child, Context, ErrorTxtWatch, MarkerGuard, Question, Reporter, RunOutcome, Step, StepState,
+    base_env, category_apps, close_category_apps, describe_app, describe_close, gate_cancelled, is_under, log_line,
+    new_run_dir, run_child, undo_cancelled_run, Context, ErrorTxtWatch, MarkerGuard, Question, Reporter, RunOutcome,
+    Step, StepState, CANCEL_REASON,
 };
 
 /// How far a debug flow goes.
@@ -456,9 +458,10 @@ pub fn run_debug(ctx: &Context, opts: &DebugOptions, rep: &Reporter, cancel: &At
             started,
             timeout_s: opts.timeout.map(|t| t.as_secs_f64()),
             log_path: Some(log_path.clone()),
+            run_dir: Some(run_dir.clone()),
         },
     );
-    let mut env = base_env(&result_file);
+    let mut env = base_env(&run_dir, &result_file);
     env.push(("AUTOMATION_SANDBOX_ROOT".to_string(), sandbox_root.to_string_lossy().into_owned()));
     env.push(("AUTOMATION_SANDBOX_MANAGED".to_string(), "1".to_string()));
     env.push(("AUTOMATION_SANDBOX_REPORT".to_string(), report_file.to_string_lossy().into_owned()));
@@ -477,9 +480,13 @@ pub fn run_debug(ctx: &Context, opts: &DebugOptions, rep: &Reporter, cancel: &At
     let mut last_guard: Option<Instant> = None;
     let strict = r.strict_excel_guard;
     let lock_ref = lock.as_ref();
+    let run_files = RunFiles::in_dir(&run_dir);
     let mut poll = || -> Option<String> {
         if cancel.load(Ordering::SeqCst) {
             return Some("Stopped by the user".to_string());
+        }
+        if let Some(reason) = gate_cancelled(&run_files) {
+            return Some(reason);
         }
         if lock_ref.is_some_and(|l| l.is_yield_requested()) {
             return Some("Stopped: a production run needs the machine".to_string());
@@ -496,10 +503,11 @@ pub fn run_debug(ctx: &Context, opts: &DebugOptions, rep: &Reporter, cancel: &At
         None
     };
     let run = run_child(&spec, &log_path, opts.timeout, rep, &mut poll);
-    let (status, message, exit_code) = match run {
+    let (status, mut message, exit_code) = match run {
         Err(e) => (RunStatus::Failed, format!("Launch failed: could not start {}: {e}", spec.program.display()), None),
         Ok(child) => {
             let (status, message) = match &child.stopped {
+                Some(reason) if reason == CANCEL_REASON => (RunStatus::Cancelled, reason.clone()),
                 Some(reason) => (RunStatus::Failed, reason.clone()),
                 None => {
                     let local = LocalResult::read(&result_file);
@@ -517,8 +525,14 @@ pub fn run_debug(ctx: &Context, opts: &DebugOptions, rep: &Reporter, cancel: &At
             (status, message, child.exit_code)
         }
     };
+    if status == RunStatus::Cancelled {
+        // Debug runs never reach the API; only the sandbox files are undone.
+        let undo = undo_cancelled_run(ctx, rep, automation.category, &run_dir);
+        message = format!("Cancelled by the user before any database write: {}", undo.summary());
+    }
     let run_state = match status {
         RunStatus::Failed => StepState::Failed(message.clone()),
+        RunStatus::Cancelled => StepState::Warning(message.clone()),
         _ => StepState::Done(format!("exit code {}", exit_code.map(|c| c.to_string()).unwrap_or_else(|| "-".into()))),
     };
     flow.done(Step::Run, run_state);
@@ -561,6 +575,7 @@ pub fn run_debug(ctx: &Context, opts: &DebugOptions, rep: &Reporter, cancel: &At
         RunStatus::Completed => StepState::Done(status.to_string()),
         RunStatus::Incomplete => StepState::Warning(status.to_string()),
         RunStatus::Failed => StepState::Failed(status.to_string()),
+        RunStatus::Cancelled => StepState::Warning(status.to_string()),
     };
     flow.done(Step::Result, result_state);
     rep.log(format!("{status}: {message}"));

@@ -67,6 +67,50 @@ pub fn scripts() -> Vec<(&'static str, String)> {
             ),
         ),
         ("fake_guard", script("FAKE GUARD", "    import time\n    time.sleep(2.5)\n    report('completed', 'guarded')")),
+        (
+            "fake_cancel",
+            script(
+                "FAKE CANCEL",
+                r#"    import time
+    run_dir = os.path.dirname(os.environ["AUTOMATION_LOCAL_RESULT_FILE"])
+    out = os.path.join(run_dir, "out")
+    made = os.path.join(out, "made.txt")
+    keep = os.path.join(run_dir, "existing.txt")
+    backup = os.path.join(run_dir, "backup", "existing.txt")
+    with open(keep, "w") as f:
+        f.write("old")
+    os.makedirs(os.path.dirname(backup))
+    with open(backup, "w") as f:
+        f.write("old")
+    with open(os.environ["AUTOMATION_ARTIFACTS_FILE"], "a", encoding="utf-8") as f:
+        f.write(json.dumps({"op": "dir", "path": out}) + "\n")
+        f.write(json.dumps({"op": "file", "path": made, "backup": None}) + "\n")
+        f.write(json.dumps({"op": "file", "path": keep, "backup": backup}) + "\n")
+    os.makedirs(out)
+    with open(made, "w") as f:
+        f.write("new")
+    with open(keep, "w") as f:
+        f.write("changed")
+    with open(os.environ["AUTOMATION_PROGRESS_FILE"], "w", encoding="utf-8") as f:
+        json.dump({"total": 3, "done": 1, "unit": "articles", "label": "123456",
+                   "run_id": os.environ.get("AUTOMATION_MONITOR_RUN_ID")}, f)
+    time.sleep(60)
+    report("completed", "not cancelled")"#,
+            ),
+        ),
+        (
+            "fake_commit",
+            script(
+                "FAKE COMMIT",
+                r#"    import time
+    with open(os.environ["AUTOMATION_COMMIT_GATE"], "x") as f:
+        f.write("commit\nlogdata write\n")
+    with open(os.environ["AUTOMATION_PROGRESS_FILE"], "w", encoding="utf-8") as f:
+        json.dump({"total": 1, "done": 1, "unit": "articles"}, f)
+    time.sleep(3)
+    report("completed", "written")"#,
+            ),
+        ),
     ]
 }
 

@@ -9,6 +9,7 @@ pub mod mode;
 pub mod pathconfig;
 pub mod relink;
 pub mod result;
+pub mod runctl;
 pub mod sandbox;
 pub mod settings;
 
