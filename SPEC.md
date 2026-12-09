@@ -75,13 +75,22 @@ the test spawned.
   - debug: `AUTOMATION_SANDBOX_ROOT=<sandbox>`, `AUTOMATION_SANDBOX_MANAGED=1`
     (Python maps paths but never copies), `AUTOMATION_SANDBOX_REPORT=<run dir>\resolved_paths.jsonl`
   - always (run control, `automations/core/run_control.py`, inert until the
-    script calls `run_control.activate()`; HOC and P7 TO TEMPLATES do):
+    script calls `run_control.activate()` (progress and cancel: HOC and P7 TO
+    TEMPLATES) or `run_control.track_progress()` (progress only: every other
+    automation)):
     `AUTOMATION_PROGRESS_FILE=<run dir>\progress.json`,
     `AUTOMATION_COMMIT_GATE=<run dir>\commit.gate`,
     `AUTOMATION_ARTIFACTS_FILE=<run dir>\artifacts.jsonl`.
 - Run control (`runctl` module):
-  - `progress.json` `{"total": n|null, "done", "unit", "label", "run_id", "time"}`,
-    rewritten atomically; `run_id` is the API run the script uses.
+  - `progress.json` `{"total": n|null, "done", "unit", "label", "run_id",
+    "cancellable", "time"}`, rewritten atomically; `run_id` is the API run the
+    script uses; `cancellable` is false after `track_progress()` (no commit
+    gate or artifact log; a missing value means true). Units per script:
+    articles (HOC/P7 TO TEMPLATES, SIGNED_DOCS), exports (E2E, ZMMPO3, SALES
+    REPORT, MATERIAL CONSUMPTIONS, SAP EXTRACTION, stock revaluation),
+    transactions (RawMaterials; the total grows as ZMMPPL and ongoing runs are
+    found), BOMs, materials (Raw_materials_cost), steps (2ND QUALITY: extracts
+    and uploads), workbooks (HOC DATABASE), PDFs (approval prices).
   - `commit.gate`: created exclusively (`create_new` / Python `open(.., "x")`);
     the first writer wins. Python writes `commit\n<reason>` in
     `run_control.commit_point()` right before its first database or KPI write
@@ -332,8 +341,10 @@ pub mod credential; // read_api_key
        never the API, never the CSV fallback.
 - `gui/`: eframe/egui window "Automation Monitor".
   - **Monitor**: runs in progress (running markers) with elapsed/timeout, a
-    progress bar `done / total <unit>` (hover: label) for scripts that write
-    `progress.json`, and Cancel: enabled while the gate is open, disabled
+    progress bar in every running row: `done / total <unit> (pct%)` (hover:
+    label), animated with the label (or `counting <unit>…`) until the total
+    is known and `starting…` before `progress.json` exists; and Cancel, only
+    for `cancellable` progress: enabled while the gate is open, disabled
     (with the reason) once committed, "Cancelling…" after a cancel; a
     confirmation window precedes `request_cancel`. Results table Time /
     Automation / Mode / Status (✔ green Completed, ⚠ amber Incomplete, ✖ red

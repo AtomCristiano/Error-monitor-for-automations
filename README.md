@@ -93,9 +93,11 @@ On the command line questions are answered **Cancel** unless `--yes` is given.
 ## The window
 
 - **Monitor**: runs in progress, with elapsed time and timeout, and the latest
-  results (✔ Completed, ⚠ Incomplete, ✖ Failed, 🚫 Cancelled). HOC TO
-  TEMPLATES and P7 TO TEMPLATES also show a progress bar (articles done /
-  articles to run; hover it for the current article) and a **Cancel** button. Click a row to see the
+  results (✔ Completed, ⚠ Incomplete, ✖ Failed, 🚫 Cancelled). Every running
+  row has a progress bar with what the automation counts: articles (HOC/P7 TO
+  TEMPLATES, SIGNED DOCS), SAP exports, transactions, BOMs, materials,
+  workbooks or PDFs, as `done / total (pct%)`; hover it for the current item.
+  HOC TO TEMPLATES and P7 TO TEMPLATES also have a **Cancel** button. Click a row to see the
   details and **Open log**. **Clear** hides the rows already shown, without
   deleting anything. Every 3 s automon also checks `automations\other\error.txt`
   and `automations\sap\error.txt` in the production root, and adds a Failed

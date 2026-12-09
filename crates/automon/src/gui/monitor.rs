@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use automon_core::events::RunEvent;
 use automon_core::result::format_hours;
-use automon_core::runctl::{self, GateState};
+use automon_core::runctl::{self, GateState, Progress};
 use chrono::{DateTime, Local};
 use eframe::egui::{self, RichText};
 
@@ -27,28 +27,49 @@ pub struct MonitorTab {
     confirm: Option<PendingCancel>,
 }
 
-/// Progress bar of a run whose script reports progress.
-fn progress_cell(ui: &mut egui::Ui, run: &RunningRun) {
-    let Some(p) = &run.progress else {
-        ui.label("");
-        return;
-    };
+/// Width of the progress bar in a running row.
+const PROGRESS_WIDTH: f32 = 280.0;
+
+/// Text of the progress bar: `done / total unit (pct%)`, or what the script
+/// is doing while it still counts its items.
+fn progress_text(progress: Option<&Progress>) -> String {
+    let Some(p) = progress else { return "starting…".to_string() };
     let unit = if p.unit.is_empty() { "items" } else { p.unit.as_str() };
-    let response = match (p.fraction(), p.total) {
-        (Some(fraction), Some(total)) => ui.add(
-            egui::ProgressBar::new(fraction).desired_width(220.0).text(format!("{} / {total} {unit}", p.done.min(total))),
-        ),
-        _ => ui.add(egui::ProgressBar::new(0.0).desired_width(220.0).animate(true).text(format!("counting {unit}…"))),
+    match p.total {
+        Some(total) => {
+            let pct = (p.fraction().unwrap_or(1.0) * 100.0).round();
+            format!("{} / {total} {unit} ({pct}%)", p.done.min(total))
+        }
+        None if !p.label.is_empty() => p.label.clone(),
+        None => format!("counting {unit}…"),
+    }
+}
+
+/// Progress bar in the row of every running run: the script's counter, or
+/// an animated bar until it reports its total.
+fn progress_cell(ui: &mut egui::Ui, run: &RunningRun) {
+    let progress = run.progress.as_ref();
+    let text = progress_text(progress);
+    let bar = match progress.and_then(Progress::fraction) {
+        Some(fraction) => egui::ProgressBar::new(fraction),
+        None => egui::ProgressBar::new(0.0).animate(true),
     };
-    if !p.label.is_empty() {
-        response.on_hover_text(&p.label);
+    let response = ui.add(bar.desired_width(PROGRESS_WIDTH).text(text));
+    match progress {
+        Some(p) if p.total.is_some() && !p.label.is_empty() => {
+            response.on_hover_text(&p.label);
+        }
+        None => {
+            response.on_hover_text("Waiting for the script to report what it will process");
+        }
+        _ => {}
     }
 }
 
 impl MonitorTab {
     /// Cancel button: only while the script has not written to the database.
     fn cancel_cell(&mut self, ui: &mut egui::Ui, run: &RunningRun) {
-        let gate = run.gate_path().filter(|_| run.progress.is_some());
+        let gate = run.gate_path().filter(|_| run.progress.as_ref().is_some_and(|p| p.cancellable));
         match (&run.gate, gate) {
             (GateState::Cancelled, _) => {
                 ui.horizontal(|ui| {
@@ -201,5 +222,23 @@ The script is stopped, every file it generated or copied is deleted             
 impl MonitorTab {
     pub(super) fn select(&mut self, id: &str) {
         self.selected = Some(id.to_string());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn progress_text_counts_or_describes() {
+        assert_eq!(progress_text(None), "starting…");
+        let counting = Progress { unit: "exports".into(), ..Progress::default() };
+        assert_eq!(progress_text(Some(&counting)), "counting exports…");
+        let planned = Progress { label: "12 article(s) to run".into(), ..counting.clone() };
+        assert_eq!(progress_text(Some(&planned)), "12 article(s) to run");
+        let running = Progress { total: Some(8), done: 2, unit: "articles".into(), ..Progress::default() };
+        assert_eq!(progress_text(Some(&running)), "2 / 8 articles (25%)");
+        let empty = Progress { total: Some(0), ..Progress::default() };
+        assert_eq!(progress_text(Some(&empty)), "0 / 0 items (100%)");
     }
 }

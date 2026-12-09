@@ -222,8 +222,8 @@ fn cancel_running(ctx: &Context, id: &str) -> Result<i32> {
             code = 1;
             continue;
         };
-        if files.progress().is_none() {
-            out(format!("{} does not support cancel (it reports no progress)", marker.automation_id));
+        if !files.progress().is_some_and(|p| p.cancellable) {
+            out(format!("{} does not support cancel", marker.automation_id));
             code = 1;
             continue;
         }

@@ -3,8 +3,10 @@
 //! the artifact log used to undo a cancelled run.
 //!
 //! Files in the run folder (paths passed to Python in environment variables):
-//! - `progress.json`: `{"total", "done", "unit", "label", "run_id", "time"}`,
-//!   rewritten atomically by Python.
+//! - `progress.json`: `{"total", "done", "unit", "label", "run_id",
+//!   "cancellable", "time"}`, rewritten atomically by Python. `cancellable`
+//!   is false for scripts that only report progress (no commit gate or
+//!   artifact log); a missing value means true.
 //! - `commit.gate`: created exclusively by whoever decides first. Python
 //!   writes `commit` right before its first database or KPI write; automon
 //!   writes `cancel` when the user cancels. The loser reads the winner's word.
@@ -74,7 +76,7 @@ impl RunFiles {
 }
 
 /// Progress reported by a script.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Progress {
     /// Items to process (`None` while the script is still counting).
     #[serde(default)]
@@ -91,6 +93,20 @@ pub struct Progress {
     /// API run id the script uses (also when it started its own run).
     #[serde(default)]
     pub run_id: Option<String>,
+    /// Whether the script honours the commit gate and records its artifacts,
+    /// so the run can be cancelled (false: progress only).
+    #[serde(default = "default_true")]
+    pub cancellable: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Default for Progress {
+    fn default() -> Progress {
+        Progress { total: None, done: 0, unit: String::new(), label: String::new(), run_id: None, cancellable: true }
+    }
 }
 
 impl Progress {
@@ -334,6 +350,11 @@ mod tests {
         let p = files.progress().unwrap();
         assert_eq!(p.fraction(), Some(0.25));
         assert_eq!(p.run_id.as_deref(), Some("r1"));
+        assert!(p.cancellable, "a missing flag keeps the cancel contract");
+        fs::write(&files.progress, r#"{"total": null, "done": 0, "unit": "exports", "cancellable": false}"#).unwrap();
+        let p = files.progress().unwrap();
+        assert!(!p.cancellable);
+        assert_eq!(p.fraction(), None);
         assert_eq!(Progress { total: None, ..Progress::default() }.fraction(), None);
         assert_eq!(Progress { total: Some(0), ..Progress::default() }.fraction(), Some(1.0));
         let env = files.env();
